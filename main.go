@@ -36,7 +36,8 @@ type Config struct {
 	DBHost     string
 	DBPort     string
 	DBName     string
-	AutoTable  bool // 是否自动选择第一个表
+	InitTable  string // 启动时指定的初始表
+	AutoTable  bool   // 是否自动选择第一个表
 	ShowHelp   bool
 }
 
@@ -64,6 +65,9 @@ func parseArgs() Config {
 	flag.StringVar(&config.DBName, "database", config.DBName, "数据库名称")
 	flag.StringVar(&config.DBName, "d", config.DBName, "数据库名称 (简写)")
 	
+	flag.StringVar(&config.InitTable, "table", config.InitTable, "启动时指定的初始表名")
+	flag.StringVar(&config.InitTable, "t", config.InitTable, "启动时指定的初始表名 (简写)")
+	
 	flag.BoolVar(&config.AutoTable, "auto-table", config.AutoTable, "自动选择第一个表，不提示")
 	flag.BoolVar(&config.AutoTable, "a", config.AutoTable, "自动选择第一个表 (简写)")
 	
@@ -83,6 +87,7 @@ func parseArgs() Config {
   -host <主机>             数据库主机 (默认：localhost, 或 DB_HOST 环境变量)
   -port <端口>             数据库端口 (默认：3306, 或 DB_PORT 环境变量)
   -d, -database <库名>     数据库名称 (默认：models, 或 DB_NAME 环境变量)
+  -t, -table <表名>        启动时直接切换到指定表
   -a, -auto-table         自动选择第一个表，不交互提示
   -h, -help               显示此帮助信息
 
@@ -91,7 +96,8 @@ func parseArgs() Config {
   mysql-cli -u root -p secret -d test   # 指定用户名、密码和数据库
   mysql-cli --host 192.168.1.100        # 指定远程主机
   mysql-cli -a                          # 自动选择第一个表
-  mysql-cli -u root -d mydb -a          # 组合使用
+  mysql-cli -t users                      # 直接切换到 users 表
+  mysql-cli -d test -t products -a      # 组合使用：指定库和表
 
 环境变量:
   DB_USER, DB_PASSWORD, DB_HOST, DB_PORT, DB_NAME
@@ -138,7 +144,16 @@ func main() {
 	fmt.Println("输入 'help' 查看命令，输入 'exit' 退出")
 
 	// 选择初始表
-	if config.AutoTable {
+	if config.InitTable != "" {
+		// 用户指定了表名，直接切换
+		currentTable = config.InitTable
+		columns, pkColumn, err = getTableColumns(currentTable)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "❌ 表 '%s' 不存在或无法访问：%v\n", currentTable, err)
+			os.Exit(1)
+		}
+		fmt.Printf("✅ 已切换到表：%s (主键：%s)\n", currentTable, pkColumn)
+	} else if config.AutoTable {
 		// 自动选择第一个表
 		tables, err := getTableList()
 		if err != nil {
