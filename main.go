@@ -12,11 +12,11 @@ import (
 )
 
 var (
-	db          *sql.DB
-	currentDB   string
+	db           *sql.DB
+	currentDB    string
 	currentTable string
-	columns     []ColumnInfo
-	pkColumn    string // 主键列名，默认 "id"
+	columns      []ColumnInfo
+	pkColumn     string // 主键列名，默认 "id"
 )
 
 type ColumnInfo struct {
@@ -106,8 +106,12 @@ func handleCommand(line string, scanner *bufio.Scanner) {
 		handleAdd(scanner)
 	case "update":
 		handleUpdate(scanner)
+	case "batch-update":
+		handleBatchUpdate(scanner)
 	case "delete":
 		handleDelete(args, scanner)
+	case "batch-delete":
+		handleBatchDelete(args, scanner)
 	default:
 		fmt.Printf("❌ 未知命令：%s，输入 'help' 查看帮助\n", cmd)
 	}
@@ -125,8 +129,10 @@ func showHelp() {
    search <列名> <关键字>   模糊查询（LIKE '%关键字%'）
    get <id>                根据主键查看单条记录详情
    add                     向导式新增记录
-   update                  向导式修改记录
-   delete <id>             根据主键删除记录（需确认）
+   update                  向导式修改单条记录
+   batch-update            批量修改记录
+   delete <id>             根据主键删除单条记录（需确认）
+   batch-delete <id1,id2..> 批量删除记录（需确认）
    exit / quit             退出程序
    help                    显示此帮助信息`)
 }
@@ -538,21 +544,147 @@ func handleUpdate(scanner *bufio.Scanner) {
 
 	// 执行更新
 	var updateQuery string
-	var args []interface{}
+	var updArgs []interface{}
 	if newVal == "" {
 		updateQuery = fmt.Sprintf("UPDATE `%s` SET `%s` = NULL WHERE `%s` = ?", currentTable, targetCol.Name, pkColumn)
-		args = []interface{}{idStr}
+		updArgs = []interface{}{idStr}
 	} else {
 		updateQuery = fmt.Sprintf("UPDATE `%s` SET `%s` = ? WHERE `%s` = ?", currentTable, targetCol.Name, pkColumn)
-		args = []interface{}{newVal, idStr}
+		updArgs = []interface{}{newVal, idStr}
 	}
 
-	if _, err := db.Exec(updateQuery, args...); err != nil {
+	if _, err := db.Exec(updateQuery, updArgs...); err != nil {
 		fmt.Printf("❌ 更新失败：%v\n", err)
 		return
 	}
 
 	fmt.Println("✅ 更新成功")
+}
+
+func handleBatchUpdate(scanner *bufio.Scanner) {
+	fmt.Println("\n🔄 批量修改记录")
+	fmt.Println("格式：修改某列的值为同一个值")
+	fmt.Println()
+
+	// 1. 选择要修改的列
+	fmt.Println("可用列:")
+	for i, col := range columns {
+		fmt.Printf(" %d. %s (%s)\n", i+1, col.Name, col.Type)
+	}
+	fmt.Print("请输入要修改的列名：")
+	colName := promptUser(scanner)
+
+	var targetCol *ColumnInfo
+	for _, col := range columns {
+		if strings.EqualFold(col.Name, colName) {
+			targetCol = &col
+			break
+		}
+	}
+	if targetCol == nil {
+		fmt.Printf("❌ 列 '%s' 不存在\n", colName)
+		return
+	}
+
+	if targetCol.IsPK {
+		fmt.Println("❌ 不建议批量修改主键列，可能导致数据混乱")
+		return
+	}
+
+	// 2. 输入新值
+	fmt.Print("请输入新值 (留空设为 NULL): ")
+	newVal := promptUser(scanner)
+
+	// 3. 选择要修改的记录
+	fmt.Println("\n选择要修改的记录:")
+	fmt.Println("  1. 输入 ID 列表 (如：1,2,3,4)")
+	fmt.Println("  2. 输入条件查询 (如：status=inactive)")
+	fmt.Print("请选择 (1/2): ")
+	choice := promptUser(scanner)
+
+	var ids []string
+	if choice == "1" {
+		fmt.Print("请输入 ID 列表 (逗号分隔): ")
+		idList := promptUser(scanner)
+		ids = parseIDList(idList)
+	} else if choice == "2" {
+		fmt.Print("请输入条件 (格式：列=值): ")
+		condition := promptUser(scanner)
+		// 解析条件
+		parts := strings.SplitN(condition, "=", 2)
+		if len(parts) != 2 {
+			fmt.Println("❌ 条件格式错误")
+			return
+		}
+		condCol := strings.TrimSpace(parts[0])
+		condVal := strings.TrimSpace(parts[1])
+
+		// 查询符合条件的 ID
+		query := fmt.Sprintf("SELECT `%s` FROM `%s` WHERE `%s` = ?", currentTable, pkColumn, condCol)
+		rows, err := db.Query(query, condVal)
+		if err != nil {
+			fmt.Printf("❌ 查询失败：%v\n", err)
+			return
+		}
+		defer rows.Close()
+
+		for rows.Next() {
+			var id string
+			if err := rows.Scan(&id); err != nil {
+				continue
+			}
+			ids = append(ids, id)
+		}
+		fmt.Printf("找到 %d 条符合条件的记录\n", len(ids))
+	} else {
+		fmt.Println("❌ 无效选择")
+		return
+	}
+
+	if len(ids) == 0 {
+		fmt.Println("❌ 没有符合条件的记录")
+		return
+	}
+
+	// 4. 确认
+	fmt.Printf("\n即将批量更新 %d 条记录:\n", len(ids))
+	fmt.Printf("  列：%s\n", targetCol.Name)
+	fmt.Printf("  新值: %s\n", newVal)
+	fmt.Printf("  ID 列表：%s\n", strings.Join(ids, ", "))
+	fmt.Print("确认批量修改？(y/N): ")
+	confirm := strings.ToLower(promptUser(scanner))
+	if confirm != "y" && confirm != "yes" {
+		fmt.Println("❌ 已取消")
+		return
+	}
+
+	// 5. 执行批量更新
+	var updateQuery string
+	var batchArgs []interface{}
+	idArgs := convertToInterface(ids)
+
+	if newVal == "" {
+		// SET col = NULL WHERE id IN (...)
+		placeholders := strings.Repeat("?,", len(ids))
+		placeholders = placeholders[:len(placeholders)-1] // 去掉最后一个逗号
+		updateQuery = fmt.Sprintf("UPDATE `%s` SET `%s` = NULL WHERE `%s` IN (%s)", currentTable, targetCol.Name, pkColumn, placeholders)
+		batchArgs = idArgs
+	} else {
+		// SET col = ? WHERE id IN (...)
+		placeholders := strings.Repeat("?,", len(ids))
+		placeholders = placeholders[:len(placeholders)-1]
+		updateQuery = fmt.Sprintf("UPDATE `%s` SET `%s` = ? WHERE `%s` IN (%s)", currentTable, targetCol.Name, pkColumn, placeholders)
+		batchArgs = append([]interface{}{newVal}, idArgs...)
+	}
+
+	result, err := db.Exec(updateQuery, batchArgs...)
+	if err != nil {
+		fmt.Printf("❌ 批量更新失败：%v\n", err)
+		return
+	}
+
+	affected, _ := result.RowsAffected()
+	fmt.Printf("✅ 批量更新成功，影响了 %d 条记录\n", affected)
 }
 
 func handleDelete(args []string, scanner *bufio.Scanner) {
@@ -584,6 +716,67 @@ func handleDelete(args []string, scanner *bufio.Scanner) {
 	} else {
 		fmt.Println("✅ 删除成功")
 	}
+}
+
+func handleBatchDelete(args []string, scanner *bufio.Scanner) {
+	if len(args) < 1 {
+		fmt.Printf("❌ 用法：batch-delete <id1,id2,id3,...>\n")
+		fmt.Println("示例：batch-delete 1,2,3,4")
+		return
+	}
+
+	idList := args[0]
+	ids := parseIDList(idList)
+
+	if len(ids) == 0 {
+		fmt.Println("❌ 无效的 ID 列表")
+		return
+	}
+
+	// 确认
+	fmt.Printf("⚠️ 确定批量删除 %d 条记录吗？(ID: %s)\n", len(ids), strings.Join(ids, ", "))
+	fmt.Println("此操作不可恢复！(y/N): ")
+	confirm := strings.ToLower(promptUser(scanner))
+	if confirm != "y" && confirm != "yes" {
+		fmt.Println("❌ 已取消")
+		return
+	}
+
+	// 执行批量删除
+	placeholders := strings.Repeat("?,", len(ids))
+	placeholders = placeholders[:len(placeholders)-1] // 去掉最后一个逗号
+	query := fmt.Sprintf("DELETE FROM `%s` WHERE `%s` IN (%s)", currentTable, pkColumn, placeholders)
+
+	result, err := db.Exec(query, convertToInterface(ids)...)
+	if err != nil {
+		fmt.Printf("❌ 批量删除失败：%v\n", err)
+		return
+	}
+
+	affected, _ := result.RowsAffected()
+	fmt.Printf("✅ 批量删除成功，删除了 %d 条记录\n", affected)
+}
+
+// 辅助函数：解析 ID 列表
+func parseIDList(idList string) []string {
+	parts := strings.Split(idList, ",")
+	var ids []string
+	for _, p := range parts {
+		id := strings.TrimSpace(p)
+		if id != "" {
+			ids = append(ids, id)
+		}
+	}
+	return ids
+}
+
+// 辅助函数：将字符串切片转换为 interface{} 切片
+func convertToInterface(strs []string) []interface{} {
+	result := make([]interface{}, len(strs))
+	for i, s := range strs {
+		result[i] = s
+	}
+	return result
 }
 
 // ---------- 辅助函数 ----------
