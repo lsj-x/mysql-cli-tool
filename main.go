@@ -115,17 +115,20 @@ func handleCommand(line string, scanner *bufio.Scanner) {
 
 func showHelp() {
 	fmt.Println(`
-  可用命令:
-    tables / switch      列出所有表并切换当前操作表
-    desc                 显示当前表结构
-    list                 列出当前表所有记录（带序号）
-    search <列名> <关键字>  模糊查询（LIKE '%关键字%'）
-    get <id>             根据主键查看单条记录详情
-    add                  向导式新增记录
-    update               向导式修改记录
-    delete <id>          根据主键删除记录（需确认）
-    exit / quit          退出程序
-    help                 显示此帮助信息`)
+ 可用命令:
+   tables / switch    列出所有表并切换当前操作表
+   desc               显示当前表结构
+   list [选项]        列出当前表记录
+       --page, -p <页码>     指定页码 (默认：1)
+       --limit, -l <条数>    每页条数 (默认：100)
+       --all, -a             显示全部记录 (>1000 条需确认)
+   search <列名> <关键字>   模糊查询（LIKE '%关键字%'）
+   get <id>                根据主键查看单条记录详情
+   add                     向导式新增记录
+   update                  向导式修改记录
+   delete <id>             根据主键删除记录（需确认）
+   exit / quit             退出程序
+   help                    显示此帮助信息`)
 }
 
 // ---------- 表选择与结构获取 ----------
@@ -160,8 +163,8 @@ func selectTable() error {
 	for i, t := range tables {
 		fmt.Printf(" %d. %s\n", i+1, t)
 	}
-	fmt.Print("请输入序号选择表：")
 
+	fmt.Print("请输入序号选择表：")
 	var input string
 	fmt.Scanln(&input)
 	idx, err := strconv.Atoi(input)
@@ -200,12 +203,10 @@ func getTableColumns(tableName string) ([]ColumnInfo, string, error) {
 		if err := rows.Scan(&name, &dataType, &isNullable, &columnKey); err != nil {
 			return nil, "", err
 		}
-
 		isPK := columnKey == "PRI"
 		if isPK {
 			pk = name
 		}
-
 		cols = append(cols, ColumnInfo{
 			Name:     name,
 			Type:     dataType,
@@ -213,7 +214,6 @@ func getTableColumns(tableName string) ([]ColumnInfo, string, error) {
 			IsPK:     isPK,
 		})
 	}
-
 	return cols, pk, nil
 }
 
@@ -221,7 +221,6 @@ func showTableStructure() {
 	fmt.Printf("\n表 %s 结构:\n", currentTable)
 	fmt.Printf("%-20s %-20s %-10s %s\n", "列名", "类型", "可空", "主键")
 	fmt.Println(strings.Repeat("-", 60))
-
 	for _, col := range columns {
 		pkFlag := ""
 		if col.IsPK {
@@ -237,8 +236,55 @@ func showTableStructure() {
 
 // ---------- CRUD 操作 ----------
 func handleList(args []string) {
-	limit := 100 // 默认显示前 100 条
-	query := fmt.Sprintf("SELECT * FROM `%s` LIMIT %d", currentTable, limit)
+	// 解析参数：--page, --limit, --all
+	page := 1
+	limit := 100
+	showAll := false
+
+	for i := 0; i < len(args); i++ {
+		switch args[i] {
+		case "--page", "-p":
+			if i+1 < len(args) {
+				if p, err := strconv.Atoi(args[i+1]); err == nil && p > 0 {
+					page = p
+					i++
+				}
+			}
+		case "--limit", "-l":
+			if i+1 < len(args) {
+				if l, err := strconv.Atoi(args[i+1]); err == nil && l > 0 {
+					limit = l
+					i++
+				}
+			}
+		case "--all", "-a":
+			showAll = true
+		}
+	}
+
+	// 如果显示全部，先查询总数
+	if showAll {
+		var totalCount int
+		if err := db.QueryRow(fmt.Sprintf("SELECT COUNT(*) FROM `%s`", currentTable)).Scan(&totalCount); err != nil {
+			fmt.Printf("❌ 查询总数失败：%v\n", err)
+			return
+		}
+		if totalCount > 1000 {
+			fmt.Printf("⚠️ 警告：记录数 (%d) 超过 1000，建议分页查看\n", totalCount)
+			fmt.Print("确定显示全部吗？(y/N): ")
+			var confirm string
+			fmt.Scanln(&confirm)
+			if strings.ToLower(confirm) != "y" && strings.ToLower(confirm) != "yes" {
+				fmt.Println("❌ 已取消")
+				return
+			}
+		}
+		limit = totalCount
+	}
+
+	// 计算 OFFSET
+	offset := (page - 1) * limit
+	query := fmt.Sprintf("SELECT * FROM `%s` LIMIT %d OFFSET %d", currentTable, limit, offset)
 	rows, err := db.Query(query)
 	if err != nil {
 		fmt.Printf("❌ 查询失败：%v\n", err)
@@ -252,7 +298,15 @@ func handleList(args []string) {
 		valuePtrs[i] = &values[i]
 	}
 
-	fmt.Printf("\n表 %s 的记录 (最多%d条):\n", currentTable, limit)
+	// 查询总数用于分页显示
+	var totalCount int
+	if err := db.QueryRow(fmt.Sprintf("SELECT COUNT(*) FROM `%s`", currentTable)).Scan(&totalCount); err != nil {
+		fmt.Printf("❌ 查询总数失败：%v\n", err)
+		return
+	}
+
+	totalPages := (totalCount + limit - 1) / limit
+	fmt.Printf("\n表 %s 的记录 (第 %d/%d 页，共 %d 条):\n", currentTable, page, totalPages, totalCount)
 	printColumnHeaders()
 
 	count := 0
@@ -264,7 +318,14 @@ func handleList(args []string) {
 		printRow(values)
 		count++
 	}
-	fmt.Printf("共 %d 条记录\n", count)
+
+	fmt.Printf("共 %d 条记录 (显示 %d-%d 条)\n", totalCount, offset+1, offset+count)
+
+	// 显示分页导航提示
+	if totalPages > 1 {
+		fmt.Println("\n💡 提示：使用 `list --page <页码> --limit <每页条数>` 翻页")
+		fmt.Printf("     示例：list --page %d --limit %d  |  list --all\n", page+1, limit)
+	}
 }
 
 func handleSearch(args []string) {
@@ -353,8 +414,8 @@ func handleGet(args []string) {
 
 func handleAdd(scanner *bufio.Scanner) {
 	fmt.Println("\n📝 新增记录 (输入值，留空表示 NULL):")
-	fieldValues := make(map[string]interface{})
 
+	fieldValues := make(map[string]interface{})
 	for _, col := range columns {
 		if col.IsPK && strings.Contains(col.Type, "int") {
 			// 自增主键跳过
@@ -378,7 +439,6 @@ func handleAdd(scanner *bufio.Scanner) {
 	var colNames []string
 	var placeholders []string
 	var args []interface{}
-
 	for _, col := range columns {
 		if val, ok := fieldValues[col.Name]; ok {
 			colNames = append(colNames, "`"+col.Name+"`")
@@ -387,9 +447,7 @@ func handleAdd(scanner *bufio.Scanner) {
 		}
 	}
 
-	query := fmt.Sprintf("INSERT INTO `%s` (%s) VALUES (%s)",
-		currentTable, strings.Join(colNames, ","), strings.Join(placeholders, ","))
-
+	query := fmt.Sprintf("INSERT INTO `%s` (%s) VALUES (%s)", currentTable, strings.Join(colNames, ","), strings.Join(placeholders, ","))
 	result, err := db.Exec(query, args...)
 	if err != nil {
 		fmt.Printf("❌ 插入失败：%v\n", err)
@@ -429,7 +487,6 @@ func handleUpdate(scanner *bufio.Scanner) {
 	for i := range values {
 		valuePtrs[i] = &values[i]
 	}
-
 	if err := row.Scan(valuePtrs...); err != nil {
 		fmt.Printf("❌ 读取记录失败：%v\n", err)
 		return
@@ -455,7 +512,6 @@ func handleUpdate(scanner *bufio.Scanner) {
 			break
 		}
 	}
-
 	if targetCol == nil {
 		fmt.Printf("❌ 列 '%s' 不存在\n", colName)
 		return
@@ -475,7 +531,6 @@ func handleUpdate(scanner *bufio.Scanner) {
 	fmt.Printf("\n即将更新 %s = %s (原值：%s)\n", targetCol.Name, newVal, formatValue(values[colIndex]))
 	fmt.Print("确认修改？(y/N): ")
 	confirm := strings.ToLower(promptUser(scanner))
-
 	if confirm != "y" && confirm != "yes" {
 		fmt.Println("❌ 已取消")
 		return
@@ -485,12 +540,10 @@ func handleUpdate(scanner *bufio.Scanner) {
 	var updateQuery string
 	var args []interface{}
 	if newVal == "" {
-		updateQuery = fmt.Sprintf("UPDATE `%s` SET `%s` = NULL WHERE `%s` = ?",
-			currentTable, targetCol.Name, pkColumn)
+		updateQuery = fmt.Sprintf("UPDATE `%s` SET `%s` = NULL WHERE `%s` = ?", currentTable, targetCol.Name, pkColumn)
 		args = []interface{}{idStr}
 	} else {
-		updateQuery = fmt.Sprintf("UPDATE `%s` SET `%s` = ? WHERE `%s` = ?",
-			currentTable, targetCol.Name, pkColumn)
+		updateQuery = fmt.Sprintf("UPDATE `%s` SET `%s` = ? WHERE `%s` = ?", currentTable, targetCol.Name, pkColumn)
 		args = []interface{}{newVal, idStr}
 	}
 
@@ -513,7 +566,6 @@ func handleDelete(args []string, scanner *bufio.Scanner) {
 	// 确认
 	fmt.Printf("⚠️ 确定删除记录 %s = %s 吗？此操作不可恢复！(y/N): ", pkColumn, idVal)
 	confirm := strings.ToLower(promptUser(scanner))
-
 	if confirm != "y" && confirm != "yes" {
 		fmt.Println("❌ 已取消")
 		return
