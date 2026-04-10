@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"encoding/csv"
 	"encoding/json"
+	"flag"
 	"fmt"
 	"os"
 	"strconv"
@@ -28,16 +29,96 @@ type ColumnInfo struct {
 	IsPK     bool
 }
 
-func main() {
-	user := getEnv("DB_USER", "root")
-	password := getEnv("DB_PASSWORD", "")
-	host := getEnv("DB_HOST", "localhost")
-	port := getEnv("DB_PORT", "3306")
-	dbname := getEnv("DB_NAME", "models")
+// 启动参数配置
+type Config struct {
+	DBUser     string
+	DBPassword string
+	DBHost     string
+	DBPort     string
+	DBName     string
+	AutoTable  bool // 是否自动选择第一个表
+	ShowHelp   bool
+}
 
-	currentDB = dbname
+func parseArgs() Config {
+	config := Config{
+		DBUser:     getEnv("DB_USER", "root"),
+		DBPassword: getEnv("DB_PASSWORD", ""),
+		DBHost:     getEnv("DB_HOST", "localhost"),
+		DBPort:     getEnv("DB_PORT", "3306"),
+		DBName:     getEnv("DB_NAME", "models"),
+		AutoTable:  false,
+		ShowHelp:   false,
+	}
+
+	// 定义命令行参数
+	flag.StringVar(&config.DBUser, "user", config.DBUser, "数据库用户名")
+	flag.StringVar(&config.DBUser, "u", config.DBUser, "数据库用户名 (简写)")
+	
+	flag.StringVar(&config.DBPassword, "password", config.DBPassword, "数据库密码")
+	flag.StringVar(&config.DBPassword, "p", config.DBPassword, "数据库密码 (简写)")
+	
+	flag.StringVar(&config.DBHost, "host", config.DBHost, "数据库主机")
+	flag.StringVar(&config.DBPort, "port", config.DBPort, "数据库端口")
+	
+	flag.StringVar(&config.DBName, "database", config.DBName, "数据库名称")
+	flag.StringVar(&config.DBName, "d", config.DBName, "数据库名称 (简写)")
+	
+	flag.BoolVar(&config.AutoTable, "auto-table", config.AutoTable, "自动选择第一个表，不提示")
+	flag.BoolVar(&config.AutoTable, "a", config.AutoTable, "自动选择第一个表 (简写)")
+	
+	flag.BoolVar(&config.ShowHelp, "help", config.ShowHelp, "显示帮助信息")
+	flag.BoolVar(&config.ShowHelp, "h", config.ShowHelp, "显示帮助信息 (简写)")
+
+	flag.Usage = func() {
+		fmt.Println(`
+🐬 MySQL CLI Tool - 万能数据库管理工具
+
+用法:
+  mysql-cli [选项]
+
+选项:
+  -u, -user <用户名>       数据库用户名 (默认：root, 或 DB_USER 环境变量)
+  -p, -password <密码>     数据库密码 (默认：空，或 DB_PASSWORD 环境变量)
+  -host <主机>             数据库主机 (默认：localhost, 或 DB_HOST 环境变量)
+  -port <端口>             数据库端口 (默认：3306, 或 DB_PORT 环境变量)
+  -d, -database <库名>     数据库名称 (默认：models, 或 DB_NAME 环境变量)
+  -a, -auto-table         自动选择第一个表，不交互提示
+  -h, -help               显示此帮助信息
+
+示例:
+  mysql-cli                              # 使用默认配置启动
+  mysql-cli -u root -p secret -d test   # 指定用户名、密码和数据库
+  mysql-cli --host 192.168.1.100        # 指定远程主机
+  mysql-cli -a                          # 自动选择第一个表
+  mysql-cli -u root -d mydb -a          # 组合使用
+
+环境变量:
+  DB_USER, DB_PASSWORD, DB_HOST, DB_PORT, DB_NAME
+  可以通过环境变量配置，命令行参数优先于环境变量
+
+交互命令:
+  启动后输入 'help' 查看所有可用命令
+`)
+	}
+
+	flag.Parse()
+
+	if config.ShowHelp {
+		flag.Usage()
+		os.Exit(0)
+	}
+
+	return config
+}
+
+func main() {
+	// 解析命令行参数
+	config := parseArgs()
+
+	// 构建 DSN
 	dsn := fmt.Sprintf("%s:%s@tcp(%s:%s)/%s?charset=utf8mb4&parseTime=True",
-		user, password, host, port, dbname)
+		config.DBUser, config.DBPassword, config.DBHost, config.DBPort, config.DBName)
 
 	var err error
 	db, err = sql.Open("mysql", dsn)
@@ -52,13 +133,35 @@ func main() {
 		os.Exit(1)
 	}
 
-	fmt.Printf("🎉 成功连接到数据库 %s\n", dbname)
+	currentDB = config.DBName
+	fmt.Printf("🎉 成功连接到数据库 %s@%s:%s\n", currentDB, config.DBHost, config.DBPort)
 	fmt.Println("输入 'help' 查看命令，输入 'exit' 退出")
 
 	// 选择初始表
-	if err := selectTable(); err != nil {
-		fmt.Fprintf(os.Stderr, "❌ 选择表失败：%v\n", err)
-		os.Exit(1)
+	if config.AutoTable {
+		// 自动选择第一个表
+		tables, err := getTableList()
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "❌ 获取表列表失败：%v\n", err)
+			os.Exit(1)
+		}
+		if len(tables) == 0 {
+			fmt.Fprintf(os.Stderr, "❌ 数据库中没有表\n")
+			os.Exit(1)
+		}
+		currentTable = tables[0]
+		columns, pkColumn, err = getTableColumns(currentTable)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "❌ 获取表结构失败：%v\n", err)
+			os.Exit(1)
+		}
+		fmt.Printf("✅ 自动选择表：%s (主键：%s)\n", currentTable, pkColumn)
+	} else {
+		// 交互式选择表
+		if err := selectTable(); err != nil {
+			fmt.Fprintf(os.Stderr, "❌ 选择表失败：%v\n", err)
+			os.Exit(1)
+		}
 	}
 
 	runInteractiveShell()
@@ -183,9 +286,15 @@ func selectTable() error {
 		fmt.Printf(" %d. %s\n", i+1, t)
 	}
 
-	fmt.Print("请输入序号选择表：")
+	fmt.Print("请输入序号选择表 (输入 'q' 退出): ")
 	var input string
 	fmt.Scanln(&input)
+	
+	if strings.ToLower(input) == "q" || strings.ToLower(input) == "quit" {
+		fmt.Println("👋 退出程序")
+		os.Exit(0)
+	}
+	
 	idx, err := strconv.Atoi(input)
 	if err != nil || idx < 1 || idx > len(tables) {
 		return fmt.Errorf("无效选择")
