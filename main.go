@@ -3,6 +3,8 @@ package main
 import (
 	"bufio"
 	"database/sql"
+	"encoding/csv"
+	"encoding/json"
 	"fmt"
 	"os"
 	"strconv"
@@ -112,6 +114,10 @@ func handleCommand(line string, scanner *bufio.Scanner) {
 		handleDelete(args, scanner)
 	case "batch-delete":
 		handleBatchDelete(args, scanner)
+	case "export":
+		handleExport(args)
+	case "import":
+		handleImport(args, scanner)
 	default:
 		fmt.Printf("❌ 未知命令：%s，输入 'help' 查看帮助\n", cmd)
 	}
@@ -133,6 +139,13 @@ func showHelp() {
    batch-update            批量修改记录
    delete <id>             根据主键删除单条记录（需确认）
    batch-delete <id1,id2..> 批量删除记录（需确认）
+   export [选项]           导出数据
+       --format, -f csv|json  导出格式 (默认：csv)
+       --file, -o <文件名>    输出文件名 (默认：table_name.csv/json)
+       --all                  导出全部记录
+   import <文件> [选项]      导入数据
+       --format, -f csv|json  导入格式 (默认：自动检测)
+       --dry-run              预览导入，不实际写入
    exit / quit             退出程序
    help                    显示此帮助信息`)
 }
@@ -444,17 +457,17 @@ func handleAdd(scanner *bufio.Scanner) {
 	// 构造 INSERT 语句
 	var colNames []string
 	var placeholders []string
-	var args []interface{}
+	var addArgs []interface{}
 	for _, col := range columns {
 		if val, ok := fieldValues[col.Name]; ok {
 			colNames = append(colNames, "`"+col.Name+"`")
 			placeholders = append(placeholders, "?")
-			args = append(args, val)
+			addArgs = append(addArgs, val)
 		}
 	}
 
 	query := fmt.Sprintf("INSERT INTO `%s` (%s) VALUES (%s)", currentTable, strings.Join(colNames, ","), strings.Join(placeholders, ","))
-	result, err := db.Exec(query, args...)
+	result, err := db.Exec(query, addArgs...)
 	if err != nil {
 		fmt.Printf("❌ 插入失败：%v\n", err)
 		return
@@ -757,6 +770,352 @@ func handleBatchDelete(args []string, scanner *bufio.Scanner) {
 	fmt.Printf("✅ 批量删除成功，删除了 %d 条记录\n", affected)
 }
 
+// ---------- 导出/导入功能 ----------
+func handleExport(args []string) {
+	format := "csv"
+	filename := ""
+	showAll := false
+
+	// 解析参数
+	for i := 0; i < len(args); i++ {
+		switch args[i] {
+		case "--format", "-f":
+			if i+1 < len(args) {
+				format = strings.ToLower(args[i+1])
+				if format != "csv" && format != "json" {
+					fmt.Println("❌ 不支持的格式，仅支持 csv 或 json")
+					return
+				}
+				i++
+			}
+		case "--file", "-o":
+			if i+1 < len(args) {
+				filename = args[i+1]
+				i++
+			}
+		case "--all", "-a":
+			showAll = true
+		}
+	}
+
+	// 默认文件名
+	if filename == "" {
+		if format == "csv" {
+			filename = currentTable + ".csv"
+		} else {
+			filename = currentTable + ".json"
+		}
+	}
+
+	// 查询所有数据
+	limit := 1000
+	if showAll {
+		var totalCount int
+		if err := db.QueryRow(fmt.Sprintf("SELECT COUNT(*) FROM `%s`", currentTable)).Scan(&totalCount); err != nil {
+			fmt.Printf("❌ 查询总数失败：%v\n", err)
+			return
+		}
+		limit = totalCount
+		if limit > 10000 {
+			fmt.Printf("⚠️ 警告：记录数 (%d) 超过 10000，导出可能需要较长时间\n", limit)
+			fmt.Print("确定继续导出吗？(y/N): ")
+			var confirm string
+			fmt.Scanln(&confirm)
+			if strings.ToLower(confirm) != "y" && strings.ToLower(confirm) != "yes" {
+				fmt.Println("❌ 已取消")
+				return
+			}
+		}
+	}
+
+	query := fmt.Sprintf("SELECT * FROM `%s` LIMIT %d", currentTable, limit)
+	rows, err := db.Query(query)
+	if err != nil {
+		fmt.Printf("❌ 查询失败：%v\n", err)
+		return
+	}
+	defer rows.Close()
+
+	// 收集数据
+	var allRows [][]string
+	var allRecords []map[string]interface{}
+
+	values := make([]interface{}, len(columns))
+	valuePtrs := make([]interface{}, len(columns))
+	for i := range values {
+		valuePtrs[i] = &values[i]
+	}
+
+	// 添加表头
+	header := make([]string, len(columns))
+	for i := range columns {
+		header[i] = columns[i].Name
+	}
+
+	count := 0
+	for rows.Next() {
+		if err := rows.Scan(valuePtrs...); err != nil {
+			fmt.Printf("❌ 扫描失败：%v\n", err)
+			continue
+		}
+
+		// CSV 格式
+		row := make([]string, len(columns))
+		for i := range columns {
+			row[i] = formatValueForCSV(values[i])
+		}
+		allRows = append(allRows, row)
+
+		// JSON 格式
+		record := make(map[string]interface{})
+		for i := range columns {
+			record[columns[i].Name] = values[i]
+		}
+		allRecords = append(allRecords, record)
+
+		count++
+	}
+
+	// 写入文件
+	var file *os.File
+	if file, err = os.Create(filename); err != nil {
+		fmt.Printf("❌ 创建文件失败：%v\n", err)
+		return
+	}
+	defer file.Close()
+
+	if format == "csv" {
+		writer := csv.NewWriter(file)
+		defer writer.Flush()
+
+		// 写入表头
+		if err := writer.Write(header); err != nil {
+			fmt.Printf("❌ 写入表头失败：%v\n", err)
+			return
+		}
+
+		// 写入数据
+		for _, row := range allRows {
+			if err := writer.Write(row); err != nil {
+				fmt.Printf("❌ 写入数据失败：%v\n", err)
+				return
+			}
+		}
+
+		fmt.Printf("✅ 导出成功： %d 条记录到 %s (CSV 格式)\n", count, filename)
+	} else {
+		encoder := json.NewEncoder(file)
+		encoder.SetIndent("", "  ")
+		if err := encoder.Encode(allRecords); err != nil {
+			fmt.Printf("❌ 写入 JSON 失败：%v\n", err)
+			return
+		}
+
+		fmt.Printf("✅ 导出成功： %d 条记录到 %s (JSON 格式)\n", count, filename)
+	}
+}
+
+func handleImport(args []string, scanner *bufio.Scanner) {
+	if len(args) < 1 {
+		fmt.Println("❌ 用法：import <文件名> [--format csv|json] [--dry-run]")
+		return
+	}
+
+	filename := args[0]
+	format := ""
+	dryRun := false
+
+	// 解析参数
+	for i := 1; i < len(args); i++ {
+		switch args[i] {
+		case "--format", "-f":
+			if i+1 < len(args) {
+				format = strings.ToLower(args[i+1])
+				i++
+			}
+		case "--dry-run":
+			dryRun = true
+		}
+	}
+
+	// 自动检测格式
+	if format == "" {
+		if strings.HasSuffix(filename, ".csv") {
+			format = "csv"
+		} else if strings.HasSuffix(filename, ".json") {
+			format = "json"
+		} else {
+			fmt.Println("❌ 无法自动检测文件格式，请指定 --format csv 或 --format json")
+			return
+		}
+	}
+
+	// 读取文件
+	file, err := os.Open(filename)
+	if err != nil {
+		fmt.Printf("❌ 打开文件失败：%v\n", err)
+		return
+	}
+	defer file.Close()
+
+	if format == "csv" {
+		importCSV(file, dryRun, scanner)
+	} else {
+		importJSON(file, dryRun, scanner)
+	}
+}
+
+func importCSV(file *os.File, dryRun bool, scanner *bufio.Scanner) {
+	reader := csv.NewReader(file)
+	records, err := reader.ReadAll()
+	if err != nil {
+		fmt.Printf("❌ 读取 CSV 失败：%v\n", err)
+		return
+	}
+
+	if len(records) < 2 {
+		fmt.Println("❌ CSV 文件为空或只有表头")
+		return
+	}
+
+	// 验证表头
+	header := records[0]
+	if len(header) != len(columns) {
+		fmt.Printf("⚠️ 警告：CSV 表头列数 (%d) 与表结构 (%d) 不匹配\n", len(header), len(columns))
+		fmt.Print("继续导入吗？(y/N): ")
+		var confirm string
+		fmt.Scanln(&confirm)
+		if strings.ToLower(confirm) != "y" && strings.ToLower(confirm) != "yes" {
+			fmt.Println("❌ 已取消")
+			return
+		}
+	}
+
+	data := records[1:]
+	fmt.Printf("📄 发现 %d 条记录\n", len(data))
+
+	if dryRun {
+		fmt.Println("\n🔍 预览导入数据:")
+		for i, row := range data {
+			if i >= 5 {
+				fmt.Println("... (仅预览前 5 条)")
+				break
+			}
+			fmt.Printf("  记录 %d: %v\n", i+1, row)
+		}
+		fmt.Print("\n确认导入？(y/N): ")
+		var confirm string
+		fmt.Scanln(&confirm)
+		if strings.ToLower(confirm) != "y" && strings.ToLower(confirm) != "yes" {
+			fmt.Println("❌ 已取消")
+			return
+		}
+	}
+
+	// 执行导入
+	insertCount := 0
+	failCount := 0
+
+	for i, row := range data {
+		// 构造 INSERT 语句
+		var colNames []string
+		var placeholders []string
+		var impArgs []interface{}
+
+		for j, col := range columns {
+			if j < len(row) {
+				val := row[j]
+				if val == "" || val == "\\N" {
+					impArgs = append(impArgs, nil)
+				} else {
+					impArgs = append(impArgs, val)
+				}
+				placeholders = append(placeholders, "?")
+				colNames = append(colNames, "`"+col.Name+"`")
+			}
+		}
+
+		query := fmt.Sprintf("INSERT INTO `%s` (%s) VALUES (%s)", currentTable, strings.Join(colNames, ","), strings.Join(placeholders, ","))
+
+		if _, err := db.Exec(query, impArgs...); err != nil {
+			fmt.Printf("⚠️ 第 %d 条记录插入失败：%v\n", i+1, err)
+			failCount++
+			continue
+		}
+		insertCount++
+	}
+
+	fmt.Printf("✅ 导入完成：成功 %d 条，失败 %d 条\n", insertCount, failCount)
+}
+
+func importJSON(file *os.File, dryRun bool, scanner *bufio.Scanner) {
+	var records []map[string]interface{}
+	decoder := json.NewDecoder(file)
+	if err := decoder.Decode(&records); err != nil {
+		fmt.Printf("❌ 读取 JSON 失败：%v\n", err)
+		return
+	}
+
+	if len(records) == 0 {
+		fmt.Println("❌ JSON 文件为空")
+		return
+	}
+
+	fmt.Printf("📄 发现 %d 条记录\n", len(records))
+
+	if dryRun {
+		fmt.Println("\n🔍 预览导入数据:")
+		for i := 0; i < len(records) && i < 5; i++ {
+			fmt.Printf("  记录 %d: %v\n", i+1, records[i])
+		}
+		if len(records) > 5 {
+			fmt.Println("... (仅预览前 5 条)")
+		}
+		fmt.Print("\n确认导入？(y/N): ")
+		var confirm string
+		fmt.Scanln(&confirm)
+		if strings.ToLower(confirm) != "y" && strings.ToLower(confirm) != "yes" {
+			fmt.Println("❌ 已取消")
+			return
+		}
+	}
+
+	// 执行导入
+	insertCount := 0
+	failCount := 0
+
+	for i, record := range records {
+		var colNames []string
+		var placeholders []string
+		var impArgs []interface{}
+
+		for _, col := range columns {
+			if val, ok := record[col.Name]; ok {
+				colNames = append(colNames, "`"+col.Name+"`")
+				placeholders = append(placeholders, "?")
+				impArgs = append(impArgs, val)
+			}
+		}
+
+		if len(colNames) == 0 {
+			fmt.Printf("⚠️ 第 %d 条记录没有有效列\n", i+1)
+			failCount++
+			continue
+		}
+
+		query := fmt.Sprintf("INSERT INTO `%s` (%s) VALUES (%s)", currentTable, strings.Join(colNames, ","), strings.Join(placeholders, ","))
+
+		if _, err := db.Exec(query, impArgs...); err != nil {
+			fmt.Printf("⚠️ 第 %d 条记录插入失败：%v\n", i+1, err)
+			failCount++
+			continue
+		}
+		insertCount++
+	}
+
+	fmt.Printf("✅ 导入完成：成功 %d 条，失败 %d 条\n", insertCount, failCount)
+}
+
 // 辅助函数：解析 ID 列表
 func parseIDList(idList string) []string {
 	parts := strings.Split(idList, ",")
@@ -777,6 +1136,17 @@ func convertToInterface(strs []string) []interface{} {
 		result[i] = s
 	}
 	return result
+}
+
+// 辅助函数：格式化值用于 CSV
+func formatValueForCSV(v interface{}) string {
+	if v == nil {
+		return ""
+	}
+	if b, ok := v.([]byte); ok {
+		return string(b)
+	}
+	return fmt.Sprintf("%v", v)
 }
 
 // ---------- 辅助函数 ----------
